@@ -19,6 +19,9 @@ const COPY = {
   recovery: { title: "设置新密码", subtitle: "输入一个新的安全密码以恢复账户。", submit: "更新密码" },
 };
 
+const termsUrl = import.meta.env.VITE_TERMS_URL?.trim();
+const privacyUrl = import.meta.env.VITE_PRIVACY_URL?.trim();
+
 export function AuthScreen({ recoveryMode = false, onRecoveryComplete }) {
   const [mode, setMode] = useState(recoveryMode ? "recovery" : "signin");
   const [name, setName] = useState("");
@@ -109,11 +112,11 @@ export function AuthScreen({ recoveryMode = false, onRecoveryComplete }) {
                 {currentMode !== "recovery" && <label><span>邮箱地址</span><div className="auth-input"><EnvelopeSimple size={18} /><input type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="name@example.com" autoComplete="email" required /></div></label>}
                 {currentMode !== "forgot" && <label><span>{currentMode === "recovery" ? "新密码" : "密码"}</span><div className="auth-input"><LockKey size={18} /><input type={visible ? "text" : "password"} value={password} onChange={(event) => setPassword(event.target.value)} placeholder="至少 8 位字符" minLength={8} autoComplete={currentMode === "signin" ? "current-password" : "new-password"} required /><button type="button" onClick={() => setVisible((value) => !value)} aria-label={visible ? "隐藏密码" : "显示密码"}>{visible ? <EyeSlash size={18} /> : <Eye size={18} />}</button></div></label>}
                 {currentMode === "signin" && <button type="button" className="forgot-link" onClick={() => switchMode("forgot")}>忘记密码？</button>}
-                {message && <div className={`auth-message ${status}`} >{status === "success" ? <CheckCircle size={17} /> : <WarningCircle size={17} />}<span>{message}</span></div>}
+                {message && <div className={`auth-message ${status}`} role={status === "error" ? "alert" : "status"} aria-live={status === "error" ? "assertive" : "polite"}>{status === "success" ? <CheckCircle size={17} /> : <WarningCircle size={17} />}<span>{message}</span></div>}
                 <button className="auth-submit" disabled={status === "loading"}>{status === "loading" ? <><i className="spinner" />处理中</> : copy.submit}</button>
               </form>
               {!recoveryMode && currentMode !== "forgot" && <p className="auth-switch">{currentMode === "signin" ? "还没有账户？" : "已经注册？"}<button onClick={() => switchMode(currentMode === "signin" ? "signup" : "signin")}>{currentMode === "signin" ? "创建账户" : "登录"}</button></p>}
-              <p className="auth-legal">继续即表示你同意服务条款与隐私政策。</p>
+              <p className="auth-legal">{termsUrl && privacyUrl ? <>继续即表示你同意<a href={termsUrl} target="_blank" rel="noreferrer">服务条款</a>与<a href={privacyUrl} target="_blank" rel="noreferrer">隐私政策</a>。</> : "服务条款与隐私政策链接将在正式部署时提供。"}</p>
             </>
           )}
         </div>
@@ -121,4 +124,3 @@ export function AuthScreen({ recoveryMode = false, onRecoveryComplete }) {
     </main>
   );
 }
-

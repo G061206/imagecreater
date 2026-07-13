@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowCounterClockwise,
-  ArrowDown,
   ArrowLeft,
   ArrowRight,
   Bell,
@@ -123,6 +122,7 @@ const DEFAULT_MODELS = [
 ];
 
 const QUALITY_CREDIT_MULTIPLIERS = { "标准": 1, "高清": 2, "超高清": 4 };
+const MAX_REFERENCE_IMAGE_BYTES = 5 * 1024 * 1024;
 
 function calculateCreditCost(model, quality, count = 1) {
   return (model?.cost || 0) * (QUALITY_CREDIT_MULTIPLIERS[quality] || 1) * count;
@@ -155,25 +155,7 @@ function readStorage(key, fallback) {
 const DEFAULT_PROJECT_ID = "default";
 
 function createProjectId() {
-  return "project-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
-}
-
-function normalizeProjects(value, fallbackName = "未命名项目") {
-  const now = new Date().toISOString();
-  const fallbackProject = { id: DEFAULT_PROJECT_ID, name: fallbackName || "未命名项目", createdAt: now, updatedAt: now };
-  if (!Array.isArray(value) || !value.length) return [fallbackProject];
-  const seen = new Set();
-  const projects = value.map((project, index) => ({
-    id: String(project?.id || (index === 0 ? DEFAULT_PROJECT_ID : createProjectId())),
-    name: String(project?.name || fallbackName || "未命名项目").trim().slice(0, 40) || "未命名项目",
-    createdAt: project?.createdAt || now,
-    updatedAt: project?.updatedAt || now,
-  })).filter((project) => {
-    if (seen.has(project.id)) return false;
-    seen.add(project.id);
-    return true;
-  });
-  return projects.length ? projects : [fallbackProject];
+  return "project-" + crypto.randomUUID();
 }
 
 function projectIdForTask(task) {
@@ -195,7 +177,7 @@ function IconButton({ label, children, className = "", onClick, disabled = false
 
 function Toast({ toast, onClose }) {
   if (!toast) return null;
-  return <button className={"toast " + (toast.type || "info")} onClick={onClose}>{toast.message}</button>;
+  return <div className={"toast " + (toast.type || "info")} role={toast.type === "error" ? "alert" : "status"} aria-live={toast.type === "error" ? "assertive" : "polite"}><span>{toast.message}</span><button onClick={onClose} aria-label="关闭通知"><X size={15} /></button></div>;
 }
 
 
@@ -361,7 +343,7 @@ function Header({ isAdmin, projects = [], activeProjectId, onProjectChange, onPr
       <div className="top-left">
         <Brand />
         <span className="top-divider" />
-        {isAdmin ? <strong className="workspace-title">管理中心</strong> : <div className="project-switcher"><button className="workspace-title workspace-title-button" onClick={() => setProjectOpen((value) => !value)} title="项目空间">{activeProject.name || "未命名项目"}<CaretDown size={13} /></button>{projectOpen && <div className="project-menu"><div className="project-menu-head"><span>当前项目</span>{editingProject ? <input value={draftProjectName} autoFocus maxLength={40} onChange={(event) => setDraftProjectName(event.target.value)} onBlur={saveProjectName} onKeyDown={(event) => { if (event.key === "Enter") saveProjectName(); if (event.key === "Escape") { setDraftProjectName(activeProject.name || "未命名项目"); setEditingProject(false); } }} /> : <strong>{activeProject.name || "未命名项目"}</strong>}</div><div className="project-list">{projects.map((project) => <button key={project.id} className={project.id === activeProject.id ? "active" : ""} onClick={() => { onProjectChange?.(project.id); setProjectOpen(false); }}>{project.id === activeProject.id ? <Check size={14} weight="bold" /> : <Layout size={14} />}<span>{project.name}</span></button>)}</div><button className="project-action" onClick={() => setEditingProject(true)}><DotsThree size={15} />重命名当前项目</button><button className="project-action" onClick={() => { onProjectCreate?.(); setProjectOpen(false); }}><Plus size={15} />新建项目</button><button className="project-action danger" disabled={projects.length <= 1} onClick={() => { onProjectDelete?.(activeProject.id); setProjectOpen(false); }}><Trash size={15} />删除当前项目</button></div>}</div>}
+        {isAdmin ? <strong className="workspace-title">管理中心</strong> : <div className="project-switcher"><button className="workspace-title workspace-title-button" onClick={() => setProjectOpen((value) => !value)} title="项目空间">{activeProject.name || "未命名项目"}<CaretDown size={13} /></button>{projectOpen && <div className="project-menu"><div className="project-menu-head"><span>当前项目</span>{editingProject ? <input value={draftProjectName} autoFocus maxLength={40} onChange={(event) => setDraftProjectName(event.target.value)} onBlur={saveProjectName} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); if (event.key === "Escape") { setDraftProjectName(activeProject.name || "未命名项目"); setEditingProject(false); } }} /> : <strong>{activeProject.name || "未命名项目"}</strong>}</div><div className="project-list">{projects.map((project) => <button key={project.id} className={project.id === activeProject.id ? "active" : ""} onClick={() => { onProjectChange?.(project.id); setProjectOpen(false); }}>{project.id === activeProject.id ? <Check size={14} weight="bold" /> : <Layout size={14} />}<span>{project.name}</span></button>)}</div><button className="project-action" onClick={() => setEditingProject(true)}><DotsThree size={15} />重命名当前项目</button><button className="project-action" onClick={() => { onProjectCreate?.(); setProjectOpen(false); }}><Plus size={15} />新建项目</button><button className="project-action danger" disabled={projects.length <= 1} onClick={() => { onProjectDelete?.(activeProject.id); setProjectOpen(false); }}><Trash size={15} />删除当前项目</button></div>}</div>}
       </div>
       {!isAdmin && (
         <form className="global-search" onSubmit={submitSearch}>
@@ -434,7 +416,7 @@ function PromptPanel({ models, availableCredits = null, project, onQueued, onGen
   const [advanced, setAdvanced] = useState(false);
   const [seed, setSeed] = useState("");
   const [negative, setNegative] = useState("");
-  const [status, setStatus] = useState("idle");
+  const [, setStatus] = useState("idle");
   const [error, setError] = useState("");
   const [queuedNotice, setQueuedNotice] = useState(false);
   const queuedNoticeTimer = useRef(null);
@@ -445,7 +427,7 @@ function PromptPanel({ models, availableCredits = null, project, onQueued, onGen
     setRatio(model.ratios[0]);
     setSize(model.sizes[0]);
     setQuality(model.qualities[0]);
-  }, [model.id]);
+  }, [model.id, model.qualities, model.ratios, model.sizes]);
 
   useEffect(() => {
     function applyPrompt(event) {
@@ -467,7 +449,23 @@ function PromptPanel({ models, availableCredits = null, project, onQueued, onGen
   }
 
   async function loadReferenceImages(event) {
-    const files = Array.from(event.target.files || []).slice(0, 4);
+    const selectedFiles = Array.from(event.target.files || []);
+    event.target.value = "";
+    if (selectedFiles.length > 4) {
+      setError("最多上传 4 张参考图");
+      return;
+    }
+    const invalidType = selectedFiles.find((file) => !["image/png", "image/jpeg", "image/webp"].includes(file.type));
+    if (invalidType) {
+      setError("参考图仅支持 PNG、JPEG 和 WebP");
+      return;
+    }
+    const oversized = selectedFiles.find((file) => file.size > MAX_REFERENCE_IMAGE_BYTES);
+    if (oversized) {
+      setError(`每张参考图不能超过 ${MAX_REFERENCE_IMAGE_BYTES / 1024 / 1024} MB`);
+      return;
+    }
+    const files = selectedFiles;
     try {
       const images = await Promise.all(files.map(readReferenceFile));
       setReferenceImages(images);
@@ -608,7 +606,7 @@ function Canvas({ result, onClear, onEdit, editTurns = [] }) {
     }
     setEditError("");
     try {
-      await onEdit?.({ instruction, sourceResult: result, referenceAsset: selectedAsset });
+      await onEdit?.({ instruction, sourceResult: result, referenceAsset: selectedAsset, referenceAssetIndex: selectedAssetIndex });
       setEditInstruction("");
     } catch (error) {
       setEditError(error.message);
@@ -701,7 +699,7 @@ function LibraryView({ title, emptyText, icon: Icon, tasks = [], models = [], lo
   return <main className="collection-page"><div className="collection-head"><div><p>{"工作空间"}</p><h1>{title}</h1></div><button className="button primary" onClick={() => window.dispatchEvent(new CustomEvent("prism:set-view", { detail: "create" }))}><Plus size={17} />{"新建作品"}</button></div><div className="filter-row"><div className="filter-search"><MagnifyingGlass size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search" /></div><button onClick={() => setStatusFilter((value) => value === "all" ? "completed" : value === "completed" ? "failed" : value === "failed" ? "active" : "all")}>{statusLabels[statusFilter]}<CaretDown size={14} /></button><button disabled={!visibleTasks.length} onClick={toggleVisible}>{allVisibleSelected ? "取消全选" : "全选"}</button><button className="danger-action" disabled={!selectedCount || deleting} onClick={deleteSelected}><Trash size={14} />{deleting ? "删除中" : "删除"}{selectedCount > 0 && <b>{selectedCount}</b>}</button><IconButton label="Refresh" onClick={onRefresh}><ClockCounterClockwise size={18} /></IconButton></div>{loading ? <div className="collection-empty"><span className="spinner" /><h2>{"正在读取"}</h2></div> : visibleTasks.length ? <div className="generation-list">{visibleTasks.map((task) => { const result = generationTaskToResult(task, models); const thumb = task.assets?.[0]?.thumbnailUrl || task.assets?.[0]?.url; const model = models.find((item) => item.id === task.model_id); const selected = selectedIds.has(task.id); return <article key={task.id} className={"generation-card " + (selected ? "selected" : "")}><button type="button" className="select-check" onClick={() => toggleSelected(task.id)} aria-label={selected ? "取消选择" : "选择作品"}>{selected && <Check size={13} weight="bold" />}</button><button type="button" className="generation-open" onClick={() => thumb && onSelect?.(result)} disabled={!thumb}><span className="generation-thumb">{thumb ? <img src={thumb} alt="" loading="lazy" decoding="async" /> : <Icon size={22} />}</span><div><strong>{task.prompt}</strong><span>{model?.name || task.model_id}</span><small>{task.created_at ? new Date(task.created_at).toLocaleString("zh-CN") : "-"}</small></div><b className={"task-status " + task.status}>{task.status === "completed" ? "成功" : task.status === "failed" ? "失败" : task.status === "processing" ? "处理中" : "排队中"}</b></button></article>; })}</div> : <div className="collection-empty"><span><Icon size={28} /></span><h2>{"这里还没有内容"}</h2><p>{emptyText}</p><button className="button ghost" onClick={() => window.dispatchEvent(new CustomEvent("prism:set-view", { detail: "create" }))}><Plus size={17} />{"开始创作"}</button></div>}</main>;
 }
 
-function CreatorApp({ models, profile, activeProject, globalSearchQuery = "", onProjectsDiscovered, onCreditsChanged }) {
+function CreatorApp({ models, profile, activeProject, globalSearchQuery = "", onCreditsChanged }) {
   const [view, setView] = useState("create");
   const [collapsed, setCollapsed] = useState(false);
   const [result, setResult] = useState(null);
@@ -710,9 +708,9 @@ function CreatorApp({ models, profile, activeProject, globalSearchQuery = "", on
   const [tasksLoading, setTasksLoading] = useState(false);
   const activeProjectId = activeProject?.id || DEFAULT_PROJECT_ID;
 
-  function isClientTaskId(id) {
+  const isClientTaskId = useCallback((id) => {
     return String(id).startsWith("client-");
-  }
+  }, []);
 
   async function deleteTasks(ids) {
     const remoteIds = ids.filter((id) => !isClientTaskId(id));
@@ -722,13 +720,11 @@ function CreatorApp({ models, profile, activeProject, globalSearchQuery = "", on
     setEditTurns((turns) => turns.filter((turn) => !ids.includes(turn.taskId)));
   }
 
-  async function loadTasks() {
+  const loadTasks = useCallback(async () => {
     setTasksLoading(true);
     try {
       const payload = await fetchWithAuth("/api/generations");
       const remoteTasks = payload.tasks || [];
-      const discoveredProjects = remoteTasks.map((task) => ({ id: task.parameters?.project_id, name: task.parameters?.project_name })).filter((project) => project.id && project.name);
-      if (discoveredProjects.length) onProjectsDiscovered?.(discoveredProjects);
       const remoteClientIds = new Set(remoteTasks.map((task) => task.parameters?.client_request_id).filter(Boolean));
       setGenerationTasks((current) => [
         ...current.filter((task) => isClientTaskId(task.id) && !remoteClientIds.has(task.id)),
@@ -739,18 +735,23 @@ function CreatorApp({ models, profile, activeProject, globalSearchQuery = "", on
     } finally {
       setTasksLoading(false);
     }
-  }
+  }, [isClientTaskId]);
 
-  useEffect(() => { loadTasks(); }, []);
+  useEffect(() => { loadTasks(); }, [loadTasks]);
   useEffect(() => { setResult(null); setEditTurns([]); }, [activeProjectId]);
   useEffect(() => {
     if (globalSearchQuery.trim()) setView("library");
   }, [globalSearchQuery]);
   useEffect(() => {
     function switchView(event) { setView(event.detail || "create"); }
+    function refreshTasks() { loadTasks(); }
     window.addEventListener("prism:set-view", switchView);
-    return () => window.removeEventListener("prism:set-view", switchView);
-  }, []);
+    window.addEventListener("prism:refresh-tasks", refreshTasks);
+    return () => {
+      window.removeEventListener("prism:set-view", switchView);
+      window.removeEventListener("prism:refresh-tasks", refreshTasks);
+    };
+  }, [loadTasks]);
 
   const scopedTasks = generationTasks.filter((task) => projectIdForTask(task) === activeProjectId);
   const queueCount = scopedTasks.filter((task) => task.status === "processing" || task.status === "reserved").length;
@@ -770,7 +771,7 @@ function CreatorApp({ models, profile, activeProject, globalSearchQuery = "", on
     setGenerationTasks((items) => items.map((task) => task.id === clientRequestId ? { ...task, status: "failed", error_message: errorMessage, completed_at: new Date().toISOString() } : task));
   };
 
-  async function submitImageEdit({ instruction, sourceResult, referenceAsset }) {
+  async function submitImageEdit({ instruction, sourceResult, referenceAsset, referenceAssetIndex = 0 }) {
     const model = models.find((item) => item.id === sourceResult?.modelId) || models.find((item) => item.name === sourceResult?.model) || models.find((item) => item.enabled) || models[0];
     if (!model) throw new Error("No available model for image editing");
 
@@ -798,13 +799,18 @@ function CreatorApp({ models, profile, activeProject, globalSearchQuery = "", on
     queued(pendingTask);
     setEditTurns((turns) => [...turns, { id: clientRequestId, instruction, status: "processing", createdAt }]);
     try {
+      let referenceUrl = referenceAsset.url;
+      if (sourceResult?.taskId && !isClientTaskId(sourceResult.taskId)) {
+        const freshSource = await fetchWithAuth(`/api/generations/${encodeURIComponent(sourceResult.taskId)}`);
+        referenceUrl = freshSource.assets?.[referenceAssetIndex]?.url || freshSource.assets?.[0]?.url || referenceUrl;
+      }
       const { data: sessionData } = await supabase.auth.getSession();
       const token = sessionData.session?.access_token;
       if (!token) throw new Error("登录状态已失效，请重新登录");
       const response = await fetch("/api/generations", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-        body: JSON.stringify({ modelId: model.id, prompt, ratio, size, quality, count: 1, referenceImages: [referenceAsset.url], negativePrompt: "", clientRequestId, editSourceTaskId: sourceResult?.taskId, editInstruction: instruction, projectId: activeProject?.id || DEFAULT_PROJECT_ID, projectName: activeProject?.name || "未命名项目" }),
+        body: JSON.stringify({ modelId: model.id, prompt, ratio, size, quality, count: 1, referenceImages: [referenceUrl], negativePrompt: "", clientRequestId, editSourceTaskId: sourceResult?.taskId, editInstruction: instruction, projectId: activeProject?.id || DEFAULT_PROJECT_ID, projectName: activeProject?.name || "未命名项目" }),
       });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload?.error || "Request failed (" + response.status + ")");
@@ -862,14 +868,14 @@ function Overview() {
   const stats = data?.stats || {};
   const statCards = [
     { label: "今日生成", value: formatInteger(stats.generatedToday), delta: trendLabel(stats.generatedTrend), icon: Sparkle },
-    { label: "活跃用户", value: formatInteger(stats.activeUsers), delta: "共 " + formatInteger(stats.totalUsers) + " 个账户", icon: Users },
+    { label: "可用账户", value: formatInteger(stats.availableAccounts), delta: "共 " + formatInteger(stats.totalUsers) + " 个账户", icon: Users },
     { label: "API 成功率", value: (Number(stats.successRate) || 0).toFixed(1) + "%", delta: "基于已完成任务", icon: ChartBar },
-    { label: "今日成本", value: formatMoney(stats.spendToday), delta: "OpenRouter usage", icon: Coins },
+    { label: "今日记录成本", value: formatMoney(stats.recordedProviderCostToday), delta: "基于接口 usage 的估算", icon: Coins },
   ];
   const chart = data?.chart || [];
   const maxCount = Math.max(1, ...chart.map((item) => item.count));
   const serviceCopy = {
-    openrouter: { name: "OpenRouter API", detail: (service) => service.detail === "configured" ? "密钥已配置" : "缺少密钥" },
+    openrouter: { name: "OpenRouter API", detail: (service) => service.detail === "reachable" ? "实时连接正常" : "当前无法连接" },
     queue: { name: "任务队列", detail: (service) => service.detail + " 个任务处理中" },
     database: { name: "Supabase", detail: (service) => service.detail + " 个账户" },
   };
@@ -990,7 +996,7 @@ function DataPage({ type }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
-  async function loadData() {
+  const loadData = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
@@ -1000,9 +1006,9 @@ function DataPage({ type }) {
     } finally {
       setLoading(false);
     }
-  }
+  }, [type]);
 
-  useEffect(() => { loadData(); }, [type]);
+  useEffect(() => { loadData(); }, [loadData]);
   const normalized = query.trim().toLowerCase();
   const rows = (data.rows || []).filter((row) => !normalized || row.cells.some((cell) => String(cell).toLowerCase().includes(normalized)));
   return <div className="admin-page"><div className="page-title"><div><p>{"平台管理"}</p><h1>{copy.title}</h1><span>{copy.sub}</span></div><button className="button ghost" onClick={loadData}><ClockCounterClockwise size={17} />{"刷新"}</button></div><div className="table-toolbar"><label><MagnifyingGlass size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search" /></label><button onClick={() => exportCsv(type + ".csv", data.headers || [], rows.map((row) => row.cells))}>{"导出"}<DownloadSimple size={14} /></button></div>{error && <div className="config-note"><WarningCircle size={18} /><div><strong>{"无法加载数据"}</strong><p>{error}</p></div></div>}<section className="table-card"><table><thead><tr>{(data.headers || []).map((item) => <th key={item}>{item}</th>)}<th /></tr></thead><tbody>{loading && <tr><td colSpan={(data.headers?.length || 1) + 1}><div className="table-loading"><span className="spinner" />{"正在读取数据"}</div></td></tr>}{!loading && rows.length === 0 && <tr><td colSpan={(data.headers?.length || 1) + 1}><div className="table-loading">{"没有匹配的数据"}</div></td></tr>}{!loading && rows.map((row) => <tr key={row.id}>{row.cells.map((cell, cellIndex) => <td key={cellIndex}>{cellIndex === 0 ? <strong>{cell}</strong> : cell}{cellIndex === row.cells.length - 1 && <span className={"row-status " + (row.tone === "bad" ? "bad" : row.tone === "warn" ? "warn" : "")} />}</td>)}<td><IconButton label="Copy row" onClick={() => { navigator.clipboard?.writeText(row.cells.join("\t")); appNotify("Row copied."); }}><DotsThree size={20} /></IconButton></td></tr>)}</tbody></table></section></div>;
@@ -1022,23 +1028,55 @@ export function App() {
   const [profileLoading, setProfileLoading] = useState(false);
   const [recoveryMode, setRecoveryMode] = useState(false);
   const [models, setModels] = useState(() => readStorage("prism_models", DEFAULT_MODELS));
-  const [projects, setProjects] = useState(() => normalizeProjects(readStorage("prism_projects", null), readStorage("prism_project_name", "未命名项目")));
+  const [projects, setProjects] = useState([]);
+  const [projectsLoading, setProjectsLoading] = useState(false);
+  const [projectsError, setProjectsError] = useState("");
   const [activeProjectId, setActiveProjectId] = useState(() => readStorage("prism_active_project_id", DEFAULT_PROJECT_ID));
   const [globalSearchQuery, setGlobalSearchQuery] = useState("");
   const [toast, setToast] = useState(null);
 
-  async function loadModels() {
+  const loadModels = useCallback(async () => {
     if (!session?.user?.id || !supabase) return;
     const query = supabase.from("ai_models").select("id,name,provider,badge,enabled,ratios,sizes,qualities,credit_cost").order("credit_cost");
     if (profile?.role !== "admin") query.eq("enabled", true);
     const { data, error } = await query;
     if (error) throw error;
     if (data?.length) setModels(data.map((item) => ({ ...item, cost: item.credit_cost })));
-  }
+  }, [profile?.role, session?.user?.id]);
+
+  const loadProjects = useCallback(async () => {
+    if (!session?.user?.id || !supabase) {
+      setProjects([]);
+      setProjectsLoading(false);
+      return;
+    }
+    setProjectsLoading(true);
+    setProjectsError("");
+    try {
+      const payload = await fetchWithAuth("/api/projects");
+      const nextProjects = (payload.projects || []).map((project) => ({
+        id: project.id,
+        name: project.name,
+        createdAt: project.created_at,
+        updatedAt: project.updated_at,
+      }));
+      if (!nextProjects.length) throw new Error("项目列表为空");
+      setProjects(nextProjects);
+      setActiveProjectId((current) => nextProjects.some((project) => project.id === current) ? current : nextProjects[0].id);
+    } catch (error) {
+      setProjectsError(error.message);
+    } finally {
+      setProjectsLoading(false);
+    }
+  }, [session?.user?.id]);
 
   useEffect(() => {
     loadModels().catch((error) => appNotify(error.message, "error"));
-  }, [session?.user?.id, profile?.role]);
+  }, [loadModels]);
+
+  useEffect(() => {
+    loadProjects();
+  }, [loadProjects]);
 
   useEffect(() => {
     if (!isSupabaseConfigured) {
@@ -1087,10 +1125,9 @@ export function App() {
         setProfileLoading(false);
       });
     return () => { active = false; };
-  }, [session?.user?.id]);
+  }, [session?.user?.email, session?.user?.id, session?.user?.user_metadata?.full_name]);
 
   useEffect(() => { localStorage.setItem("prism_models", JSON.stringify(models)); }, [models]);
-  useEffect(() => { localStorage.setItem("prism_projects", JSON.stringify(projects)); }, [projects]);
   useEffect(() => { localStorage.setItem("prism_active_project_id", JSON.stringify(activeProjectId)); }, [activeProjectId]);
   useEffect(() => { if (!projects.some((project) => project.id === activeProjectId)) setActiveProjectId(projects[0]?.id || DEFAULT_PROJECT_ID); }, [projects, activeProjectId]);
   useEffect(() => {
@@ -1108,25 +1145,46 @@ export function App() {
 
   if (authLoading) return <div className="app-loading"><span className="brand-mark"><Sparkle size={16} weight="fill" /></span><i className="spinner" />正在恢复安全会话</div>;
   if (!isSupabaseConfigured || !session || recoveryMode) return <AuthScreen recoveryMode={recoveryMode} onRecoveryComplete={() => setRecoveryMode(false)} />;
-  if (profileLoading || !profile) return <div className="app-loading"><span className="brand-mark"><Sparkle size={16} weight="fill" /></span><i className="spinner" />正在加载账户资料</div>;
+  if (profileLoading || !profile || projectsLoading) return <div className="app-loading"><span className="brand-mark"><Sparkle size={16} weight="fill" /></span><i className="spinner" />正在加载账户资料</div>;
+  if (projectsError) return <div className="account-blocked"><WarningCircle size={28} /><h1>无法加载项目</h1><p>{projectsError}</p><button className="button primary" onClick={loadProjects}>重试</button></div>;
   if (profile.status === "suspended") return <div className="account-blocked"><WarningCircle size={28} /><h1>账户已暂停</h1><p>请联系管理员恢复账户后再继续使用 Prism。</p><button className="button ghost" onClick={() => supabase.auth.signOut()}>退出登录</button></div>;
 
   const role = profile.role;
   const isAdmin = mode === "admin";
   const activeProject = projects.find((project) => project.id === activeProjectId) || projects[0] || { id: DEFAULT_PROJECT_ID, name: "未命名项目" };
-  function createProject() {
+  async function createProject() {
     const name = window.prompt("项目名称", "项目 " + (projects.length + 1));
     const trimmed = name?.trim().slice(0, 40);
     if (!trimmed) return;
-    const project = { id: createProjectId(), name: trimmed, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-    setProjects((items) => [...items, project]);
-    setActiveProjectId(project.id);
-    setMode("creator");
-    setGlobalSearchQuery("");
-    appNotify("已创建项目");
+    try {
+      const payload = await fetchWithAuth("/api/projects", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: createProjectId(), name: trimmed }),
+      });
+      const project = { id: payload.project.id, name: payload.project.name, createdAt: payload.project.created_at, updatedAt: payload.project.updated_at };
+      setProjects((items) => [...items, project]);
+      setActiveProjectId(project.id);
+      setMode("creator");
+      setGlobalSearchQuery("");
+      appNotify("已创建项目");
+    } catch (error) {
+      appNotify(error.message, "error");
+    }
   }
-  function renameProject(id, name) {
+  async function renameProject(id, name) {
+    const previous = projects;
     setProjects((items) => items.map((project) => project.id === id ? { ...project, name, updatedAt: new Date().toISOString() } : project));
+    try {
+      await fetchWithAuth(`/api/projects/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+    } catch (error) {
+      setProjects(previous);
+      appNotify(error.message, "error");
+    }
   }
   function changeProject(id) {
     setActiveProjectId(id);
@@ -1134,32 +1192,31 @@ export function App() {
     setGlobalSearchQuery("");
     appNotify("已切换项目");
   }
-  function deleteProject(id) {
+  async function deleteProject(id) {
     if (projects.length <= 1) {
       appNotify("至少保留一个项目", "error");
       return;
     }
     const target = projects.find((project) => project.id === id);
     if (!target) return;
-    if (!window.confirm(`确定删除项目“${target.name}”吗？项目内已有作品文件不会被删除。`)) return;
-    const nextProjects = projects.filter((project) => project.id !== id);
-    setProjects(nextProjects);
-    if (activeProjectId === id) setActiveProjectId(nextProjects[0]?.id || DEFAULT_PROJECT_ID);
-    setMode("creator");
-    setGlobalSearchQuery("");
-    appNotify("已删除项目");
-  }
-  function mergeDiscoveredProjects(discoveredProjects) {
-    setProjects((items) => {
-      const existing = new Set(items.map((project) => project.id));
-      const additions = discoveredProjects.filter((project) => !existing.has(project.id)).map((project) => ({ id: project.id, name: String(project.name).slice(0, 40) || "未命名项目", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }));
-      return additions.length ? [...items, ...additions] : items;
-    });
+    if (!window.confirm(`确定删除项目“${target.name}”吗？其中的作品会移入另一个保留项目。`)) return;
+    try {
+      const payload = await fetchWithAuth(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
+      const nextProjects = projects.filter((project) => project.id !== id);
+      setProjects(nextProjects);
+      setActiveProjectId(payload.fallbackProject?.id || nextProjects[0]?.id || DEFAULT_PROJECT_ID);
+      setMode("creator");
+      setGlobalSearchQuery("");
+      window.dispatchEvent(new CustomEvent("prism:refresh-tasks"));
+      appNotify("已删除项目，作品已移动");
+    } catch (error) {
+      appNotify(error.message, "error");
+    }
   }
   return (
     <div className="app-shell">
       <Header isAdmin={isAdmin} projects={projects} activeProjectId={activeProject.id} onProjectChange={changeProject} onProjectCreate={createProject} onProjectRename={renameProject} onProjectDelete={deleteProject} onGlobalSearch={setGlobalSearchQuery} role={role} profile={profile} user={session.user} onProfileUpdated={setProfile} onSignOut={() => supabase.auth.signOut()} onAdmin={() => { if (role === "admin") setMode("admin"); }} onCreator={() => setMode("creator")} />
-      {isAdmin ? <AdminApp models={models} setModels={setModels} onRefreshModels={loadModels} /> : <CreatorApp models={models} profile={profile} activeProject={activeProject} globalSearchQuery={globalSearchQuery} onProjectsDiscovered={mergeDiscoveredProjects} onCreditsChanged={(credits) => setProfile((current) => current ? { ...current, credits } : current)} />}
+      {isAdmin ? <AdminApp models={models} setModels={setModels} onRefreshModels={loadModels} /> : <CreatorApp models={models} profile={profile} activeProject={activeProject} globalSearchQuery={globalSearchQuery} onCreditsChanged={(credits) => setProfile((current) => current ? { ...current, credits } : current)} />}
       <Toast toast={toast} onClose={() => setToast(null)} />
     </div>
   );

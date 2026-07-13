@@ -75,7 +75,9 @@ npm run dev         # 同时启动 Vite 和 Express
 npm run dev:app     # 只启动前端
 npm run dev:server  # 只启动后端
 npm run build       # 构建前端
-npm run check       # 后端语法检查 + 前端生产构建
+npm run lint        # ESLint（React Hooks + Node）
+npm test            # 后端安全与队列单元测试
+npm run check       # 全量语法检查 + lint + 单元测试 + 生产构建
 npm start           # 启动 Express 生产服务
 ```
 
@@ -89,6 +91,8 @@ npm start           # 启动 Express 生产服务
 SITE_ADDRESS=images.example.com
 VITE_SUPABASE_URL=https://your-project-ref.supabase.co
 VITE_SUPABASE_ANON_KEY=your-publishable-key
+VITE_TERMS_URL=https://images.example.com/terms
+VITE_PRIVACY_URL=https://images.example.com/privacy
 ```
 
 `server/.env` 用于服务端：
@@ -105,6 +109,12 @@ APP_URL=https://images.example.com
 APP_NAME=Prism Image Studio
 REQUEST_TIMEOUT_MS=180000
 MAX_CONCURRENT_GENERATIONS=4
+MAX_CONCURRENT_GENERATIONS_PER_USER=2
+MAX_GENERATION_QUEUE=20
+GENERATION_RATE_LIMIT_PER_MINUTE=12
+MAX_REFERENCE_IMAGE_BYTES=5242880
+OPENROUTER_HEALTH_TIMEOUT_MS=8000
+REPORT_TIMEZONE=Asia/Shanghai
 LOG_LEVEL=info
 ```
 
@@ -124,6 +134,7 @@ supabase/migrations/202606220006_server_only_admin_updates.sql
 supabase/migrations/202606230001_add_grok_imagine_model.sql
 supabase/migrations/202606250001_use_gpt_image_2.sql
 supabase/migrations/202606260001_add_flux2_seedream_models.sql
+supabase/migrations/20260710094420_persist_projects_and_harden_generation_cleanup.sql
 ```
 
 随后在 Supabase Dashboard 配置：
@@ -163,7 +174,7 @@ curl -fsS https://images.example.com/api/health
 健康检查正常时会返回：
 
 ```json
-{"status":"ok","database":"ok"}
+{"status":"ok","database":"ok","openrouter":"ok"}
 ```
 
 更新版本：
@@ -236,7 +247,7 @@ npm run check
 git diff --check
 ```
 
-本仓库没有单独的单元测试脚本；`npm run check` 会覆盖后端语法检查和前端生产构建。
+`npm run check` 会检查全部服务端/脚本文件语法，运行 ESLint 和单元测试，然后执行前端生产构建。当前测试重点覆盖生成队列、速率限制、请求取消、日志令牌脱敏、远程图片 SSRF 防护、下载大小限制与关键迁移约束。
 
 ## 安全说明
 

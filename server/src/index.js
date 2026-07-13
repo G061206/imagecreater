@@ -9,9 +9,14 @@ import pinoHttp from "pino-http";
 import { z } from "zod";
 import { config } from "./config.js";
 import { generateForUser, generationSchema } from "./generation.js";
+import { FixedWindowRateLimiter, HttpError } from "./limits.js";
+import { LOGGER_OPTIONS } from "./logging.js";
 import { authenticate, supabaseAdmin } from "./supabase.js";
 
-const logger = pino({ level: process.env.LOG_LEVEL || "info" });
+const logger = pino({
+  ...LOGGER_OPTIONS,
+  level: process.env.LOG_LEVEL || "info",
+});
 const app = express();
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const dist = path.join(root, "app", "dist");
@@ -19,13 +24,73 @@ const dist = path.join(root, "app", "dist");
 app.disable("x-powered-by");
 app.set("trust proxy", 1);
 app.use(pinoHttp({ logger }));
-app.use(helmet({ contentSecurityPolicy: false, crossOriginResourcePolicy: { policy: "cross-origin" } }));
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      connectSrc: ["'self'", "https:"],
+      imgSrc: ["'self'", "data:", "blob:", "https:"],
+      fontSrc: ["'self'", "data:"],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      frameAncestors: ["'none'"],
+    },
+  },
+  crossOriginResourcePolicy: { policy: "cross-origin" },
+}));
 app.use(compression());
-app.use(express.json({ limit: "1mb" }));
+const requestBodyLimitMb = Math.ceil((config.MAX_REFERENCE_IMAGE_BYTES * 4 * 4 / 3) / (1024 * 1024)) + 2;
+app.use(express.json({ limit: `${requestBodyLimitMb}mb` }));
+
+const generationRateLimiter = new FixedWindowRateLimiter({ windowMs: 60_000 });
+
+function limitGenerationRequests(request, response, next) {
+  const result = generationRateLimiter.consumeMany([
+    { key: `user:${request.user.id}`, limit: config.GENERATION_RATE_LIMIT_PER_MINUTE },
+    { key: `ip:${request.ip}`, limit: config.GENERATION_RATE_LIMIT_PER_MINUTE * 4 },
+  ]);
+  if (result.allowed) return next();
+  response.set("Retry-After", String(Math.ceil(result.retryAfterMs / 1000)));
+  return next(new HttpError("Too many generation requests", {
+    status: 429,
+    code: "GENERATION_RATE_LIMIT",
+  }));
+}
+
+let openRouterHealthCache = { checkedAt: 0, ok: false };
+
+async function checkOpenRouter({ force = false } = {}) {
+  if (!force && Date.now() - openRouterHealthCache.checkedAt < 30_000) return openRouterHealthCache;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), config.OPENROUTER_HEALTH_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${config.OPENROUTER_BASE_URL.replace(/\/$/, "")}/models`, {
+      signal: controller.signal,
+      headers: { Authorization: `Bearer ${config.OPENROUTER_API_KEY}` },
+    });
+    openRouterHealthCache = { checkedAt: Date.now(), ok: response.ok, status: response.status };
+    await response.body?.cancel();
+  } catch {
+    openRouterHealthCache = { checkedAt: Date.now(), ok: false, status: 0 };
+  } finally {
+    clearTimeout(timeout);
+  }
+  return openRouterHealthCache;
+}
 
 app.get("/api/health", async (_request, response) => {
-  const { error } = await supabaseAdmin.from("ai_models").select("id", { head: true, count: "exact" });
-  response.status(error ? 503 : 200).json({ status: error ? "degraded" : "ok", database: error ? "unavailable" : "ok" });
+  const [{ error }, provider] = await Promise.all([
+    supabaseAdmin.from("ai_models").select("id", { head: true, count: "exact" }),
+    checkOpenRouter({ force: true }),
+  ]);
+  const ok = !error && provider.ok;
+  response.status(ok ? 200 : 503).json({
+    status: ok ? "ok" : "degraded",
+    database: error ? "unavailable" : "ok",
+    openrouter: provider.ok ? "ok" : "unavailable",
+  });
 });
 
 app.get("/api/live", (_request, response) => {
@@ -52,6 +117,87 @@ const adminModelUpdateSchema = z.object({
   enabled: z.boolean(),
 });
 
+const projectCreateSchema = z.object({
+  id: z.string().min(1).max(120).regex(/^[A-Za-z0-9-]+$/),
+  name: z.string().trim().min(1).max(80),
+});
+
+const projectUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+});
+
+async function ensureDefaultProject(userId) {
+  const { error } = await supabaseAdmin.from("projects").upsert({
+    user_id: userId,
+    id: "default",
+    name: "未命名项目",
+  }, { onConflict: "user_id,id", ignoreDuplicates: true });
+  if (error) throw error;
+}
+
+app.get("/api/projects", authenticate, async (request, response, next) => {
+  try {
+    await ensureUserProfile(request.user);
+    await ensureDefaultProject(request.user.id);
+    const { data, error } = await supabaseAdmin
+      .from("projects")
+      .select("id,name,created_at,updated_at")
+      .eq("user_id", request.user.id)
+      .is("archived_at", null)
+      .order("created_at", { ascending: true });
+    if (error) throw error;
+    response.json({ projects: data || [] });
+  } catch (error) { next(error); }
+});
+
+app.post("/api/projects", authenticate, async (request, response, next) => {
+  try {
+    await ensureUserProfile(request.user);
+    const input = projectCreateSchema.parse(request.body);
+    const { data, error } = await supabaseAdmin
+      .from("projects")
+      .insert({ user_id: request.user.id, id: input.id, name: input.name })
+      .select("id,name,created_at,updated_at")
+      .single();
+    if (error) throw error;
+    response.status(201).json({ project: data });
+  } catch (error) { next(error); }
+});
+
+app.patch("/api/projects/:id", authenticate, async (request, response, next) => {
+  try {
+    const input = projectUpdateSchema.parse(request.body);
+    const { data, error } = await supabaseAdmin
+      .from("projects")
+      .update({ name: input.name })
+      .eq("user_id", request.user.id)
+      .eq("id", request.params.id)
+      .is("archived_at", null)
+      .select("id,name,created_at,updated_at")
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return response.status(404).json({ error: "Project not found" });
+    return response.json({ project: data });
+  } catch (error) { return next(error); }
+});
+
+app.delete("/api/projects/:id", authenticate, async (request, response, next) => {
+  try {
+    const { data, error } = await supabaseAdmin.rpc("archive_project", {
+      p_user_id: request.user.id,
+      p_project_id: request.params.id,
+    });
+    if (error?.message?.includes("CANNOT_ARCHIVE_LAST_PROJECT")) {
+      throw new HttpError("At least one project must remain", { status: 409, code: "LAST_PROJECT" });
+    }
+    if (error?.message?.includes("PROJECT_NOT_FOUND")) {
+      throw new HttpError("Project not found", { status: 404, code: "PROJECT_NOT_FOUND" });
+    }
+    if (error) throw error;
+    response.json({ archived: request.params.id, fallbackProject: data });
+  } catch (error) { next(error); }
+});
+
 
 const PLAN_CREDITS = { free: 100, pro: 2000, studio: 10000 };
 const PLAN_LABELS = { free: "Free", pro: "Pro", studio: "Studio" };
@@ -64,20 +210,25 @@ const STATUS_LABELS = {
   suspended: "\u5df2\u6682\u505c",
 };
 
-function startOfLocalDay(offset = 0) {
-  const value = new Date();
-  value.setHours(0, 0, 0, 0);
-  value.setDate(value.getDate() + offset);
-  return value;
-}
-
 function asDate(value) {
   return value ? new Date(value) : null;
 }
 
 function dayKey(value) {
   const date = asDate(value);
-  return date && !Number.isNaN(date.valueOf()) ? date.toISOString().slice(0, 10) : "";
+  if (!date || Number.isNaN(date.valueOf())) return "";
+  const parts = new Intl.DateTimeFormat("en", {
+    timeZone: config.REPORT_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function relativeDayKey(offset = 0) {
+  return dayKey(new Date(Date.now() + offset * 86_400_000));
 }
 
 function numberValue(value) {
@@ -97,16 +248,29 @@ function durationSeconds(start, end) {
   return Math.max(0, Math.round((finished - started) / 100) / 10);
 }
 
+async function fetchAllRows(queryPage, { pageSize = 1000, maxRows = 100000 } = {}) {
+  const rows = [];
+  for (let from = 0; from < maxRows; from += pageSize) {
+    const { data, error } = await queryPage(from, from + pageSize - 1);
+    if (error) throw error;
+    const page = data || [];
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
+  }
+  throw new HttpError("Admin reporting dataset is too large for in-process aggregation", {
+    status: 503,
+    code: "ADMIN_REPORT_LIMIT",
+  });
+}
+
 async function loadAdminData() {
   const [profilesResult, tasksResult, modelsResult] = await Promise.all([
-    supabaseAdmin.from("profiles").select("id,email,full_name,role,plan,credits,status,created_at").limit(10000),
-    supabaseAdmin.from("generation_tasks").select("id,user_id,model_id,prompt,image_count,status,credit_cost,provider_cost,error_message,created_at,completed_at").order("created_at", { ascending: false }).limit(10000),
-    supabaseAdmin.from("ai_models").select("id,name,provider,enabled,credit_cost").limit(10000),
+    fetchAllRows((from, to) => supabaseAdmin.from("profiles").select("id,email,full_name,role,plan,credits,status,created_at").order("created_at", { ascending: true }).range(from, to)),
+    fetchAllRows((from, to) => supabaseAdmin.from("generation_tasks").select("id,user_id,model_id,prompt,image_count,status,credit_cost,provider_cost,error_message,created_at,completed_at").order("created_at", { ascending: false }).range(from, to)),
+    supabaseAdmin.from("ai_models").select("id,name,provider,enabled,credit_cost").order("id"),
   ]);
-  if (profilesResult.error) throw profilesResult.error;
-  if (tasksResult.error) throw tasksResult.error;
   if (modelsResult.error) throw modelsResult.error;
-  return { profiles: profilesResult.data || [], tasks: tasksResult.data || [], models: modelsResult.data || [] };
+  return { profiles: profilesResult, tasks: tasksResult, models: modelsResult.data || [] };
 }
 
 async function ensureUserProfile(user) {
@@ -149,11 +313,11 @@ app.patch("/api/admin/models", authenticate, requireAdmin, async (request, respo
 
 app.get("/api/admin/overview", authenticate, requireAdmin, async (_request, response, next) => {
   try {
-    const { profiles, tasks, models } = await loadAdminData();
-    const todayStart = startOfLocalDay(0);
-    const yesterdayStart = startOfLocalDay(-1);
-    const todayTasks = tasks.filter((task) => asDate(task.created_at) >= todayStart);
-    const yesterdayTasks = tasks.filter((task) => asDate(task.created_at) >= yesterdayStart && asDate(task.created_at) < todayStart);
+    const [{ profiles, tasks, models }, providerHealth] = await Promise.all([loadAdminData(), checkOpenRouter()]);
+    const todayKey = relativeDayKey(0);
+    const yesterdayKey = relativeDayKey(-1);
+    const todayTasks = tasks.filter((task) => dayKey(task.created_at) === todayKey);
+    const yesterdayTasks = tasks.filter((task) => dayKey(task.created_at) === yesterdayKey);
     const settledTasks = tasks.filter((task) => task.status === "completed" || task.status === "failed");
     const completedTasks = settledTasks.filter((task) => task.status === "completed");
     const successRate = settledTasks.length ? Math.round((completedTasks.length / settledTasks.length) * 1000) / 10 : 0;
@@ -161,8 +325,7 @@ app.get("/api/admin/overview", authenticate, requireAdmin, async (_request, resp
     const modelMap = new Map(models.map((model) => [model.id, model]));
     const dayBuckets = new Map();
     for (let index = 6; index >= 0; index -= 1) {
-      const date = startOfLocalDay(-index);
-      dayBuckets.set(date.toISOString().slice(0, 10), 0);
+      dayBuckets.set(relativeDayKey(-index), 0);
     }
     for (const task of tasks) {
       const key = dayKey(task.created_at);
@@ -179,15 +342,15 @@ app.get("/api/admin/overview", authenticate, requireAdmin, async (_request, resp
       stats: {
         generatedToday: todayTasks.length,
         generatedTrend: trendPercent(todayTasks.length, yesterdayTasks.length),
-        activeUsers: profiles.filter((profile) => profile.status === "active").length,
+        availableAccounts: profiles.filter((profile) => profile.status === "active").length,
         totalUsers: profiles.length,
         successRate,
-        spendToday,
+        recordedProviderCostToday: spendToday,
       },
       chart: Array.from(dayBuckets.entries()).map(([date, count]) => ({ date, count })),
       modelUsage,
       services: [
-        { id: "openrouter", ok: Boolean(config.OPENROUTER_API_KEY), detail: config.OPENROUTER_API_KEY ? "configured" : "missing_key" },
+        { id: "openrouter", ok: providerHealth.ok, detail: providerHealth.ok ? "reachable" : "unavailable" },
         { id: "queue", ok: true, detail: String(queueCount) },
         { id: "database", ok: true, detail: String(profiles.length) },
       ],
@@ -300,28 +463,44 @@ app.delete("/api/generations/:id", authenticate, async (request, response, next)
     if (!task) return response.status(404).json({ error: "Generation not found" });
 
     const storagePaths = (task.generation_assets || []).map((asset) => asset.storage_path).filter(Boolean);
-    if (storagePaths.length) {
-      const { error: storageError } = await supabaseAdmin.storage.from("generated-images").remove(storagePaths);
-      if (storageError) throw storageError;
-    }
-
     const { error: deleteError } = await supabaseAdmin
       .from("generation_tasks")
       .delete()
       .eq("id", task.id)
       .eq("user_id", request.user.id);
     if (deleteError) throw deleteError;
-    return response.json({ deleted: task.id });
+
+    let storageCleanupPending = false;
+    if (storagePaths.length) {
+      const { error: storageError } = await supabaseAdmin.storage.from("generated-images").remove(storagePaths);
+      if (storageError) {
+        storageCleanupPending = true;
+        request.log.warn({ err: storageError, taskId: task.id }, "generation storage cleanup deferred");
+      }
+    }
+    return response.json({ deleted: task.id, storageCleanupPending });
   } catch (error) { return next(error); }
 });
 
 
-app.post("/api/generations", authenticate, async (request, response, next) => {
+app.post("/api/generations", authenticate, limitGenerationRequests, async (request, response, next) => {
+  const controller = new AbortController();
+  const onAborted = () => controller.abort();
+  const onClosed = () => {
+    if (!response.writableEnded) controller.abort();
+  };
+  request.once("aborted", onAborted);
+  response.once("close", onClosed);
   try {
     await ensureUserProfile(request.user);
-    const result = await generateForUser(request.user.id, generationSchema.parse(request.body));
+    const result = await generateForUser(request.user.id, generationSchema.parse(request.body), { signal: controller.signal });
     response.status(201).json(result);
-  } catch (error) { next(error); }
+  } catch (error) {
+    next(error);
+  } finally {
+    request.removeListener("aborted", onAborted);
+    response.removeListener("close", onClosed);
+  }
 });
 
 app.get("/api/generations/:id", authenticate, async (request, response, next) => {
@@ -339,18 +518,36 @@ app.get("/{*path}", (_request, response) => response.sendFile(path.join(dist, "i
 
 app.use((error, request, response, _next) => {
   request.log.error({ err: error }, "request failed");
-  if (error?.name === "ZodError") return response.status(400).json({ error: "Invalid generation parameters", details: error.issues });
+  if (error?.name === "ZodError") return response.status(400).json({ error: "Invalid request parameters", details: error.issues });
+  if (error?.type === "entity.too.large") {
+    return response.status(413).json({ error: `Request body is too large; each reference image must be at most ${Math.round(config.MAX_REFERENCE_IMAGE_BYTES / 1024 / 1024)} MB` });
+  }
   const rawMessage = error?.name === "AbortError" ? "Generation timed out" : error?.message || "Internal server error";
   const code = error?.code || (/INSUFFICIENT_CREDITS_OR_INACTIVE/.test(rawMessage) ? "INSUFFICIENT_CREDITS_OR_INACTIVE" : /MODEL_UNAVAILABLE/.test(rawMessage) ? "MODEL_UNAVAILABLE" : null);
-  const message = error?.code
+  const safeCodes = new Set([
+    "INSUFFICIENT_CREDITS_OR_INACTIVE", "MODEL_UNAVAILABLE", "GENERATION_USER_LIMIT",
+    "GENERATION_QUEUE_FULL", "GENERATION_RATE_LIMIT", "GENERATION_TIMEOUT", "GENERATION_CANCELLED",
+    "GENERATION_FINALIZATION_UNKNOWN",
+    "LAST_PROJECT", "PROJECT_NOT_FOUND",
+    "ADMIN_REPORT_LIMIT",
+  ]);
+  const safeCode = safeCodes.has(code) ? code : null;
+  const message = safeCode && error instanceof HttpError
     ? rawMessage
-    : code === "INSUFFICIENT_CREDITS_OR_INACTIVE"
+    : safeCode === "INSUFFICIENT_CREDITS_OR_INACTIVE"
       ? "\u8d26\u6237\u672a\u6fc0\u6d3b\u6216\u5269\u4f59\u79ef\u5206\u4e0d\u8db3\uff0c\u8bf7\u68c0\u67e5\u8d26\u6237\u72b6\u6001\u548c\u79ef\u5206\u4f59\u989d\u3002"
-      : code === "MODEL_UNAVAILABLE"
+      : safeCode === "MODEL_UNAVAILABLE"
         ? "\u8be5\u6a21\u578b\u5f53\u524d\u672a\u542f\u7528\u6216\u4e0d\u53ef\u7528\u3002"
-        : rawMessage;
-  const status = error?.status || (code === "INSUFFICIENT_CREDITS_OR_INACTIVE" ? 402 : code === "MODEL_UNAVAILABLE" ? 400 : 500);
-  return response.status(status).json({ error: message, ...(code ? { code } : {}), ...(error?.details ? { details: error.details } : {}) });
+        : "Internal server error";
+  const status = safeCode
+    ? error?.status || (safeCode === "INSUFFICIENT_CREDITS_OR_INACTIVE" ? 402 : safeCode === "MODEL_UNAVAILABLE" ? 400 : 500)
+    : error?.name === "AbortError" ? 499 : 500;
+  return response.status(status).json({
+    error: message,
+    ...(safeCode ? { code: safeCode } : {}),
+    ...(safeCode && error?.details ? { details: error.details } : {}),
+    ...(status >= 500 ? { requestId: request.id } : {}),
+  });
 });
 
 const server = app.listen(config.PORT, "0.0.0.0", () => logger.info({ port: config.PORT }, "Prism server listening"));

@@ -1,7 +1,18 @@
 import crypto from "node:crypto";
 import { z } from "zod";
 import { config } from "./config.js";
+import { collectImageCandidates, readImage, uniqueImages } from "./image-source.js";
+import { GenerationLimiter, HttpError } from "./limits.js";
 import { supabaseAdmin } from "./supabase.js";
+
+const referenceImageSchema = z.string()
+  .max(Math.ceil(config.MAX_REFERENCE_IMAGE_BYTES * 4 / 3) + 256)
+  .regex(/^(?:data:image\/(?:png|jpeg|webp);base64,|https:\/\/)/)
+  .refine((value) => {
+    if (!value.startsWith("data:")) return value.length <= 4096;
+    const encoded = value.slice(value.indexOf(",") + 1).replace(/\s/g, "");
+    return encoded.length <= Math.ceil(config.MAX_REFERENCE_IMAGE_BYTES * 4 / 3) + 4;
+  }, "Reference image exceeds the configured size limit");
 
 export const generationSchema = z.object({
   modelId: z.string().min(1).max(200),
@@ -10,7 +21,7 @@ export const generationSchema = z.object({
   size: z.enum(["1K", "2K", "4K", "1024", "1536", "2048"]),
   quality: z.enum(["标准", "高清", "超高清"]),
   count: z.number().int().min(1).max(4),
-  referenceImages: z.array(z.string().regex(/^(?:data:image\/(?:png|jpeg|webp);base64,|https?:\/\/)/)).max(4).optional().default([]),
+  referenceImages: z.array(referenceImageSchema).max(4).optional().default([]),
   negativePrompt: z.string().trim().max(1000).optional().default(""),
   seed: z.number().int().min(0).max(2147483647).optional(),
   clientRequestId: z.string().min(1).max(100).regex(/^client-[A-Za-z0-9-]+$/).optional(),
@@ -20,18 +31,11 @@ export const generationSchema = z.object({
   editInstruction: z.string().trim().max(1000).optional(),
 });
 
-class Semaphore {
-  constructor(limit) { this.limit = limit; this.active = 0; this.queue = []; }
-  async acquire() {
-    if (this.active < this.limit) { this.active += 1; return; }
-    await new Promise((resolve) => this.queue.push(resolve));
-    this.active += 1;
-  }
-  release() { this.active -= 1; this.queue.shift()?.(); }
-}
-const slots = new Semaphore(config.MAX_CONCURRENT_GENERATIONS);
-
-const IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+const slots = new GenerationLimiter({
+  maxActive: config.MAX_CONCURRENT_GENERATIONS,
+  maxQueue: config.MAX_GENERATION_QUEUE,
+  maxPerUser: config.MAX_CONCURRENT_GENERATIONS_PER_USER,
+});
 const QUALITY_MAP = { 标准: "standard", 高清: "medium", 超高清: "high" };
 const LEGACY_MODEL_IDS = new Map([
   ["openai/gpt-5.4-image-2", "openai/gpt-image-2"],
@@ -193,65 +197,10 @@ function buildModelRequest(input) {
   return build(input);
 }
 
-function dataUrlFromBase64(value, mimeType = "image/png") {
-  const clean = typeof value === "string" ? value.replace(/\s/g, "") : "";
-  return clean ? "data:" + mimeType + ";base64," + clean : null;
-}
-
-function isLikelyBase64Image(value) {
-  return typeof value === "string" && value.length > 200 && /^[A-Za-z0-9+/=\r\n]+$/.test(value);
-}
-
-function mimeFromValue(value, fallback = "image/png") {
-  return IMAGE_MIME_TYPES.has(value || "") ? value : fallback;
-}
-
-function collectImageCandidates(value, output, seen = new Set()) {
-  if (!value || output.length >= 16) return;
-  if (typeof value === "string") {
-    if (/^data:image\/(?:png|jpeg|webp);base64,/i.test(value) || /^https?:\/\//i.test(value)) {
-      output.push(value);
-      return;
-    }
-    for (const match of value.matchAll(/data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=\r\n]+/gi)) output.push(match[0]);
-    for (const match of value.matchAll(/https?:\/\/[^\s)'"<>]+/gi)) output.push(match[0]);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) collectImageCandidates(item, output, seen);
-    return;
-  }
-  if (typeof value !== "object" || seen.has(value)) return;
-  seen.add(value);
-
-  const mimeType = mimeFromValue(value.mime_type || value.mimeType || value.media_type || value.mediaType);
-  for (const key of ["b64_json", "base64_json", "image_base64", "imageBase64", "base64", "b64"]) {
-    if (typeof value[key] === "string") output.push(dataUrlFromBase64(value[key], mimeType));
-  }
-  for (const key of ["data", "result", "image"]) {
-    if (isLikelyBase64Image(value[key])) output.push(dataUrlFromBase64(value[key], mimeType));
-  }
-  if (typeof value.data === "string" && /^image\//.test(value.type || value.media_type || value.mime_type || "")) output.push(dataUrlFromBase64(value.data, mimeFromValue(value.type || value.media_type || value.mime_type)));
-
-  if (typeof value.url === "string") collectImageCandidates(value.url, output, seen);
-  if (typeof value.image_url === "string") collectImageCandidates(value.image_url, output, seen);
-  if (value.image_url?.url) collectImageCandidates(value.image_url.url, output, seen);
-  if (value.source?.data && /^image\//.test(value.source?.media_type || "")) output.push(dataUrlFromBase64(value.source.data, value.source.media_type));
-
-  for (const key of ["choices", "message", "data", "images", "content", "text", "image", "image_url", "output", "outputs", "output_image", "generated_image", "result", "results", "response"]) {
-    if (value[key] && !(typeof value[key] === "string" && ["data", "image", "result"].includes(key))) collectImageCandidates(value[key], output, seen);
-  }
-}
-
-function uniqueImages(images) {
-  return [...new Set(images.filter(Boolean))];
-}
-
 function extractImagesEndpointImages(payload) {
   const images = [];
   for (const item of Array.isArray(payload?.data) ? payload.data : []) {
-    if (typeof item?.b64_json === "string") images.push(dataUrlFromBase64(item.b64_json, mimeFromValue(item.mime_type || item.mimeType)));
-    if (typeof item?.url === "string") images.push(item.url);
+    collectImageCandidates(item, images);
   }
   collectImageCandidates(payload, images);
   return uniqueImages(images);
@@ -261,7 +210,7 @@ function extractChatCompletionImages(payload) {
   const images = [];
   for (const choice of Array.isArray(payload?.choices) ? payload.choices : []) {
     const message = choice?.message || {};
-    collectImageCandidates(message.images, images);
+    collectImageCandidates(message.images, images, new Set(), true);
     collectImageCandidates(message.content, images);
   }
   collectImageCandidates(payload, images);
@@ -294,21 +243,6 @@ async function callOpenRouter(modelRequest, signal) {
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(payload?.error?.message || `OpenRouter ${modelRequest.label} request failed (${response.status})`);
   return payload;
-}
-
-function decodeDataUrl(value) {
-  const match = value.match(/^data:(image\/(?:png|jpeg|webp));base64,([\s\S]+)$/);
-  return match ? { mimeType: match[1], bytes: Buffer.from(match[2], "base64") } : null;
-}
-
-async function readImage(value, signal) {
-  const inline = decodeDataUrl(value);
-  if (inline) return inline;
-  const response = await fetch(value, { signal, redirect: "follow" });
-  if (!response.ok) throw new Error(`Generated image download failed (${response.status})`);
-  const mimeType = response.headers.get("content-type")?.split(";")[0];
-  if (!IMAGE_MIME_TYPES.has(mimeType)) throw new Error("Provider returned an unsupported image format");
-  return { mimeType, bytes: Buffer.from(await response.arrayBuffer()) };
 }
 
 const extensionFor = (mimeType) => ({ "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" })[mimeType];
@@ -365,14 +299,24 @@ async function reserve(userId, input) {
   return data;
 }
 
-export async function generateForUser(userId, rawInput) {
-  await slots.acquire();
+export async function generateForUser(userId, rawInput, { signal: requestSignal } = {}) {
   const input = normalizeInput(rawInput);
   let reservation;
+  let acquired = false;
+  let completed = false;
+  let completionUnknown = false;
   const uploaded = [];
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), config.REQUEST_TIMEOUT_MS * input.count);
+  let timedOut = false;
+  const onRequestAbort = () => controller.abort(requestSignal?.reason);
+  requestSignal?.addEventListener("abort", onRequestAbort, { once: true });
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, config.REQUEST_TIMEOUT_MS * input.count);
   try {
+    await slots.acquire(userId, controller.signal);
+    acquired = true;
     reservation = await reserve(userId, input);
     const providerPayloads = [];
     const images = [];
@@ -388,7 +332,6 @@ export async function generateForUser(userId, rawInput) {
 
     for (const image of images) {
       const { mimeType, bytes } = await readImage(image, controller.signal);
-      if (bytes.length > 20 * 1024 * 1024) throw new Error("Generated image exceeds 20 MB");
       const storagePath = `${userId}/${reservation.task_id}/${crypto.randomUUID()}.${extensionFor(mimeType)}`;
       const { error } = await supabaseAdmin.storage.from("generated-images").upload(storagePath, bytes, { contentType: mimeType, upsert: false });
       if (error) throw error;
@@ -397,23 +340,57 @@ export async function generateForUser(userId, rawInput) {
 
     const { error: assetError } = await supabaseAdmin.from("generation_assets").insert(uploaded.map((asset) => ({ task_id: reservation.task_id, storage_path: asset.storagePath, mime_type: asset.mimeType, byte_size: asset.byteSize })));
     if (assetError) throw assetError;
+    const assets = await Promise.all(uploaded.map(async (asset) => {
+      const { data, error } = await supabaseAdmin.storage.from("generated-images").createSignedUrl(asset.storagePath, 3600);
+      if (error || !data?.signedUrl) throw error || new Error("Unable to sign generated image");
+      return { url: data.signedUrl, mimeType: asset.mimeType };
+    }));
     const providerRequestIds = providerPayloads.map((payload) => payload?.id).filter(Boolean).map(String);
     const providerCost = providerPayloads.reduce((sum, payload) => sum + (Number(payload?.usage?.cost ?? 0) || 0), 0);
     const { error: completeError } = await supabaseAdmin.rpc("complete_generation_task", { p_task_id: reservation.task_id, p_provider_request_ids: providerRequestIds, p_provider_cost: providerCost || null });
-    if (completeError) throw completeError;
-
-    const assets = await Promise.all(uploaded.map(async (asset) => {
-      const { data, error } = await supabaseAdmin.storage.from("generated-images").createSignedUrl(asset.storagePath, 3600);
-      if (error) throw error;
-      return { url: data.signedUrl, mimeType: asset.mimeType };
-    }));
+    if (completeError) {
+      const { data: taskState, error: stateError } = await supabaseAdmin
+        .from("generation_tasks")
+        .select("status")
+        .eq("id", reservation.task_id)
+        .maybeSingle();
+      if (taskState?.status === "completed") {
+        completed = true;
+        return { taskId: reservation.task_id, creditCost: reservation.credit_cost, creditsRemaining: reservation.credits_remaining, assets };
+      }
+      if (stateError || !taskState) {
+        completionUnknown = true;
+        throw new HttpError("Generation finalization could not be confirmed; refresh the library before retrying", {
+          status: 503,
+          code: "GENERATION_FINALIZATION_UNKNOWN",
+        });
+      }
+      throw completeError;
+    }
+    completed = true;
     return { taskId: reservation.task_id, creditCost: reservation.credit_cost, creditsRemaining: reservation.credits_remaining, assets };
   } catch (error) {
-    if (uploaded.length) await supabaseAdmin.storage.from("generated-images").remove(uploaded.map((asset) => asset.storagePath));
-    if (reservation?.task_id) await supabaseAdmin.rpc("fail_generation_task", { p_task_id: reservation.task_id, p_error_message: error.name === "AbortError" ? "Generation timed out" : error.message, p_refund: true });
+    if (reservation?.task_id && !completed && !completionUnknown) {
+      await supabaseAdmin.from("generation_assets").delete().eq("task_id", reservation.task_id);
+      await supabaseAdmin.rpc("fail_generation_task", {
+        p_task_id: reservation.task_id,
+        p_error_message: error.name === "AbortError" ? timedOut ? "Generation timed out" : "Generation request cancelled" : error.message,
+        p_refund: true,
+      });
+    }
+    if (uploaded.length && !completed && !completionUnknown) {
+      await supabaseAdmin.storage.from("generated-images").remove(uploaded.map((asset) => asset.storagePath));
+    }
+    if (error?.name === "AbortError") {
+      throw new HttpError(timedOut ? "Generation timed out" : "Generation request cancelled", {
+        status: timedOut ? 504 : 499,
+        code: timedOut ? "GENERATION_TIMEOUT" : "GENERATION_CANCELLED",
+      });
+    }
     throw error;
   } finally {
     clearTimeout(timeout);
-    slots.release();
+    requestSignal?.removeEventListener("abort", onRequestAbort);
+    if (acquired) slots.release(userId);
   }
 }
