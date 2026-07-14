@@ -68,6 +68,5 @@ export function AccountSettings({ open, onClose, profile, user, onProfileUpdated
 }
 
 function Feedback({ status, message }) {
-  return <div className={`auth-message ${status}`}>{status === "success" ? <CheckCircle size={17} /> : <WarningCircle size={17} />}<span>{message}</span></div>;
+  return <div className={`auth-message ${status}`} role={status === "error" ? "alert" : "status"} aria-live={status === "error" ? "assertive" : "polite"}>{status === "success" ? <CheckCircle size={17} /> : <WarningCircle size={17} />}<span>{message}</span></div>;
 }
-
